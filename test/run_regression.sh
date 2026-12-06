@@ -346,8 +346,41 @@ PY
   rm -f /dev/shm/loc_src_test.mp4
 fi
 
+echo "== Case Q: スリバー区間を含む plan の統合分割方式 (デコード距離対策) =="
+# 回帰防止: LLM カット由来のスリバー (1.2秒未満の保持区間) が長い区間に
+# 隣接すると、旧グルーピングは [長い区間, スリバー] を1グラフに合体させ、
+# ffmpeg 6.x の無界キューがデコード距離 (先行区間長+ギャップ) に比例
+# してフレームを溜め、メモリを使い切って SIGKILL された (実素材・
+# Colab ffmpeg 6.1.1)。対策後はディゾルブを縮めて本体を保証し、全区間が
+# 単独 atom + 入力分割した trans atom で描かれ、尺も合うことを確認する。
+EDITPY="$OLDPWD/edit.py" python3 - <<'PY'
+import importlib.util, json, os
+spec = importlib.util.spec_from_file_location("edit", os.environ["EDITPY"])
+e = importlib.util.module_from_spec(spec); spec.loader.exec_module(e)
+p = json.load(open("planM.json"))  # big.mp4 (150s) の plan を流用
+keeps = [[0, 60], [60.3, 60.8], [61.2, 90], [95, 100], [100.4, 101.0],
+         [101.5, 150]]
+p["silence"]["keeps"] = keeps
+p["render"] = {"dissolve": 0.8, "intro_sec": 5, "outro_sec": 5,
+               "asset_type": "video"}
+_, main_len = e._join_plan([tuple(k) for k in keeps], 0.8, 30.0)
+asset_dur = p["asset"]["duration"]
+expected = asset_dur + main_len + asset_dur - 2 * 0.8
+p["expected_duration"] = round(expected, 2)
+json.dump(p, open("planQ.json", "w"), ensure_ascii=False)
+open("expectedQ.txt", "w").write(str(p["expected_duration"]))
+print(f"OK   Q plan (keeps={len(keeps)}, expected={p['expected_duration']})")
+PY
+$E render --plan planQ.json --thumb assetM_audio.mp4 -o outQ.mp4 > renderQ.log 2>&1
+grep -q "統合分割方式" renderQ.log || { echo "FAIL Q: 統合方式が使われていない"; cat renderQ.log; exit 1; }
+checktol "$(dur outQ.mp4)" "$(cat expectedQ.txt)" "Q render (slivers, unified)" 0.6
+
 echo "== AI検出・ポリシーの単体テスト (モック/フェイクHTTP) =="
 python3 "$OLDPWD/test/test_ai_detect.py" > ai_detect.log 2>&1 \
   && echo "OK   test_ai_detect.py" || { cat ai_detect.log; exit 1; }
+
+echo "== デコード距離の構造テスト (モック) =="
+python3 "$OLDPWD/test/test_decode_distance.py" > decode_distance.log 2>&1 \
+  && echo "OK   test_decode_distance.py" || { cat decode_distance.log; exit 1; }
 
 echo "REGRESSION OK"

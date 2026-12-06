@@ -377,23 +377,82 @@ def _suggest_start(speakers, presenters):
     return float(segs[0]["start"])
 
 
+def _min_body(fps):
+    """区間の本体 (前後のディゾルブを除いた長さ) の下限。
+    描画側 (_build_main_cut_smart / _build_unified) と同じ値を使う。"""
+    return max(0.12, 3.0 / max(fps, 1))
+
+
+def _shrink_pair(before, after, target):
+    """before + after が target 以下になるよう、大きい側から縮める。
+    どちらも 0 未満にはしない。"""
+    over = before + after - target
+    if over <= 0:
+        return before, after
+    if before >= after:
+        cut = min(over, before - after)
+        before -= cut
+        over -= cut
+    else:
+        cut = min(over, after - before)
+        after -= cut
+        over -= cut
+    if over > 0 and before + after > 0:
+        cut = min(over, before + after)
+        b_cut = cut * before / (before + after)
+        before -= b_cut
+        after -= cut - b_cut
+    return max(before, 0.0), max(after, 0.0)
+
+
 def _join_plan(keeps, dissolve, fps):
     """保持区間をつなぐ際の (ディゾルブ秒, xfade offset) のリストと、
-    つないだ後の本編長を返す。短い区間ではディゾルブを自動で短くする
-    (従来 _build_main_cut 内の計算と同一)。"""
+    つないだ後の本編長を返す。
+
+    ディゾルブは両隣区間の 45% を上限としつつ、各区間の本体
+    (前後のディゾルブを除いた長さ) が _min_body 以上になるよう、
+    必要ならさらに縮める。本体が短すぎる区間 (LLM カット等で生じる
+    1秒未満のスリバー) があると、描画側はその区間を直前のグループへ
+    合体させて描くしかなくなり、合体したグラフのデコード距離
+    (先行区間の長さ+ギャップ) が伸びて ffmpeg 6.x の無界キューで
+    メモリを使い切る。ディゾルブを縮めて本体を保証すれば、全区間を
+    単独の本体 atom + つなぎ目 atom で表現でき、合体が不要になる。"""
     total = sum(b - a for a, b in keeps)
     joins = []
     if len(keeps) < 2 or dissolve <= 0:
         return joins, total
-    acc = keeps[0][1] - keeps[0][0]
+    frame = 1.0 / max(fps, 1)
+    min_body = _min_body(fps)
+    lens = [b - a for a, b in keeps]
+    ds = []
     for k in range(1, len(keeps)):
-        prev_len = keeps[k - 1][1] - keeps[k - 1][0]
-        seg_len = keeps[k][1] - keeps[k][0]
-        d = min(dissolve, 0.45 * prev_len, 0.45 * seg_len)
-        d = max(d, 1.0 / max(fps, 1))  # 最低1フレーム
-        d = min(d, seg_len * 0.9, acc * 0.9)
+        d = min(dissolve, 0.45 * lens[k - 1], 0.45 * lens[k])
+        ds.append(max(d, frame))  # 最低1フレーム
+    # --- 本体保証: 各区間で d_before + d_after <= 区間長 - min_body ---
+    for k in range(len(keeps)):
+        bi, ai = k - 1, k
+        before = ds[bi] if bi >= 0 else 0.0
+        after = ds[ai] if ai < len(ds) else 0.0
+        target = lens[k] - min_body
+        if before + after <= target:
+            continue
+        if target < 2 * frame:
+            # 本体 min_body は諦め、本体が最低1フレーム残ることを優先
+            target = max(lens[k] - frame, 0.0)
+            target = min(target, before + after)  # 増やすことはない
+        if target <= 0 and lens[k] > 0:
+            target = min(before + after, lens[k] * 0.5)
+        before, after = _shrink_pair(before, after, target)
+        if bi >= 0:
+            ds[bi] = before
+        if ai < len(ds):
+            ds[ai] = after
+    # --- offset の蓄積計算 (縮小は本体を広げるだけなので安全) ---
+    acc = lens[0]
+    for k in range(1, len(keeps)):
+        d = min(ds[k - 1], 0.9 * acc, 0.9 * lens[k])
         joins.append((d, acc - d))
-        acc = acc + seg_len - d
+        acc = acc + lens[k] - d
     return joins, acc
 
 
@@ -412,9 +471,11 @@ def _render_chain2(inputs, segments, ds, width, height, fps, out_path,
 
     inputs: 入力仕様のリスト。各要素は
       {"kind": "file",  "path": Path, "audio": bool, "seek": float,
-       "hwaccel": bool}
+       "hwaccel": bool, "dur": float (任意)}
       {"kind": "image", "path": Path, "audio": False}  (静止画ループ入力)
       "seek" は入力シーク秒 (その入力の segments はシーク後の時刻で渡す)。
+      "dur" を付けると入力の読み取り長を制限し、その入力のデコーダが
+      担当区間より先を読み進まないようにする (デコード距離対策)。
       "audio" が False の区間は無音 (anullsrc) で埋める。
     segments: (入力インデックス, 開始秒, 終了秒) のリスト。
     venc: 映像エンコーダ引数 (例: libx264 の crf/preset や NVENC 引数)。
@@ -465,6 +526,8 @@ def _render_chain2(inputs, segments, ds, width, height, fps, out_path,
                 cmd += ["-hwaccel", "cuda"]
             if spec.get("seek", 0.0) > 0:
                 cmd += ["-ss", f"{spec['seek']:.3f}"]
+            if spec.get("dur"):
+                cmd += ["-t", f"{spec['dur']:.3f}"]
             cmd += ["-i", str(spec["path"])]
     cmd += ["-filter_complex", ";".join(filters),
             "-map", "[v]", "-map", "[a]",
@@ -489,6 +552,82 @@ def _render_chain(input_video, segments, ds, width, height, fps, out_path,
     _render_chain2(inputs, segs, ds, width, height, fps, out_path, venc,
                    progress_cb, expected, base_pct=base_pct, span_pct=span_pct,
                    pcm_audio=pcm_audio)
+
+
+def _render_segments_split(input_video, segments, ds, width, height, fps,
+                           out_path, venc, progress_cb, expected,
+                           base_pct=0, span_pct=100, hwaccel=False):
+    """区間ごとに入力を分けて (各入力に -ss と -t を付けて) 描く。
+
+    同一入力への複数 trim + xfade では、2番目の区間の先頭フレームが
+    到着するまでの間、ffmpeg 6.x の CLI がデコード済みフレームを
+    無界キューに溜め続ける (7.0 で有界化された)。溜まる量は
+    デコード距離 (先行区間の長さ + 区間間のギャップ) に比例する
+    (実測: 1080p25 で約78MB/秒〜)。入力を区間ごとに分け、各入力の
+    読み取り長も担当区間に制限すれば、どのデコーダも自区間しか
+    読み進まず、距離は実質ゼロになる。"""
+    inputs, segs = [], []
+    for a, b in segments:
+        seek = max(0.0, a - 0.5)
+        inputs.append({"kind": "file", "path": Path(input_video),
+                       "audio": True, "seek": seek,
+                       "dur": (b - seek) + 0.5, "hwaccel": hwaccel})
+        segs.append((len(inputs) - 1, a - seek, b - seek))
+    _render_chain2(inputs, segs, ds, width, height, fps, out_path, venc,
+                   progress_cb, expected, base_pct=base_pct,
+                   span_pct=span_pct, pcm_audio=True)
+
+
+# 単一入力グラフ内の各つなぎ目で許すデコード距離の上限 (秒)。
+# ffmpeg 6.x の無界キューは 1080p25 で約78MB/秒〜のフレームを溜める
+# ため、8秒でも約0.6〜1GB に達する。これを超える合体は行わない。
+_DECODE_DISTANCE_MAX = 8.0
+
+
+def _group_units(starts, lens, dbefore, min_body):
+    """本体が短い区間を直前のグループへ寄せるグルーピング。
+
+    starts[i]: 区間 i の開始 (ソース時刻)、lens[i]: 区間 i の長さ、
+    dbefore[i]: 区間 i の手前のつなぎ目のディゾルブ秒。
+    戻り値は区間 index のリストのリスト (グループ列)。
+
+    合体すると、その区間のつなぎ目のデコード距離は「グループ先頭
+    区間の本体開始から当該区間の本体開始まで (+シークの余裕 0.5秒)」
+    になる。これが _DECODE_DISTANCE_MAX を超える合体は行わない
+    (本体が短い区間は _join_plan 側でディゾルブを縮めて本体を
+    保証するのが本筋で、合体は最後の手段)。"""
+    n = len(lens)
+    groups = []
+    for k in range(n):
+        body_len = lens[k] - dbefore[k] - (dbefore[k + 1] if k < n - 1 else 0.0)
+        merge = False
+        if groups and body_len < min_body:
+            first = groups[-1][0]
+            dist = ((starts[k] + dbefore[k])
+                    - (starts[first] + dbefore[first]) + 0.5)
+            merge = dist <= _DECODE_DISTANCE_MAX
+        if merge:
+            groups[-1].append(k)
+        else:
+            groups.append([k])
+    # 先頭グループ単独の出力が短すぎる場合は次のグループと合体させる
+    # (ただし合体後の末尾区間のデコード距離が上限を超えるなら合体しない)
+    while len(groups) > 1:
+        g = groups[0]
+        out_len = (sum(lens[k] for k in g) - dbefore[g[0]]
+                   - (dbefore[g[-1] + 1] if g[-1] < n - 1 else 0.0)
+                   - sum(dbefore[k] for k in g[1:]))
+        if out_len >= min_body:
+            break
+        merged = g + groups[1]
+        first, last = merged[0], merged[-1]
+        dist = ((starts[last] + dbefore[last])
+                - (starts[first] + dbefore[first]) + 0.5)
+        if dist > _DECODE_DISTANCE_MAX:
+            break
+        groups[0] = merged
+        groups.pop(1)
+    return groups
 
 
 # 単一グラフ方式 (全区間を1つの ffmpeg で xfade 接続) が安全な上限。
@@ -530,32 +669,18 @@ def _build_main_cut_smart(input_video, keeps, joins, width, height, fps,
     lens = [b - a for a, b in keeps]
     # dbefore[k] = 区間 k の手前のつなぎ目のディゾルブ秒 (区間0は 0)
     dbefore = [0.0] + [d for d, _ in joins]
-    min_body = max(0.12, 3.0 / max(fps, 1))
+    min_body = _min_body(fps)
 
     # --- 区間をグループ化する ---
     # 既定は1区間=1グループ。ボディ (前後のトランジションを除いた長さ)
     # が短すぎる区間は直前のグループに寄せ、チェーンとして書き出す。
-    groups = []
-    for k in range(n):
-        body_len = lens[k] - dbefore[k] - (dbefore[k + 1] if k < n - 1 else 0.0)
-        if groups and body_len < min_body:
-            groups[-1].append(k)
-        else:
-            groups.append([k])
-    # 先頭グループが単独で短すぎる場合は次のグループと合体させる
-    while len(groups) > 1:
-        g = groups[0]
-        out_len = (sum(lens[k] for k in g) - dbefore[g[0]]
-                   - (dbefore[g[-1] + 1] if g[-1] < n - 1 else 0.0)
-                   - sum(dbefore[k] for k in g[1:]))
-        if out_len >= min_body:
-            break
-        groups[0] = g + groups.pop(1)
+    # 合体はデコード距離が上限を超えない場合に限る (_group_units)。
+    groups = _group_units([a for a, _ in keeps], lens, dbefore, min_body)
 
     # --- 描画ユニット列 (グループ本体 / グループ間のトランジション) ---
     units = []  # ("group", [seg...]) | ("trans", k)  k は次区間の index
     for gi, g in enumerate(groups):
-        if gi > 0:
+        if gi > 0 and dbefore[g[0]] > 0:
             units.append(("trans", g[0]))
         units.append(("group", g))
 
@@ -585,7 +710,18 @@ def _build_main_cut_smart(input_video, keeps, joins, width, height, fps,
                 d = dbefore[k]
                 pa, pb = keeps[k - 1], keeps[k]
                 segments = [(pa[1] - d, pa[1]), (pb[0], pb[0] + d)]
-                ds = [d]
+                # つなぎ目断片は区間ごとに入力を分ける。同一入力の
+                # 2区間 trim では、ギャップ (カット区間) の長さに比例
+                # してデコード済みフレームがキューに溜まるため。
+                venc = ["-c:v", "libx264", "-crf", str(crf),
+                        "-preset", preset]
+                _render_segments_split(input_video, segments, [d],
+                                       width, height, fps, atom, venc,
+                                       progress_cb, span, base_pct=base,
+                                       span_pct=pct_span, hwaccel=hwaccel)
+                atom_files.append(atom)
+                done_span += span
+                continue
             else:
                 g = u[1]
                 segments = []
@@ -683,19 +819,33 @@ def _build_unified(plan, thumb, output, cfg, enc_args, progress_cb, workdir,
     else:
         dbefore = [0.0, dissolve] + [d for d, _ in joins] + [dissolve]
     lens = [c["b"] - c["a"] for c in clips]
-    min_body = max(0.12, 3.0 / max(fps, 1))
+    min_body = _min_body(fps)
 
     # --- グループ化 (_build_main_cut_smart と同じ方針) ---
     # 本体 (前後のつなぎ目を除いた長さ) が短すぎるクリップは直前の
     # グループに寄せ、小さなチェーンとして書き出す。チェーンは複数
     # 入力対応 (_render_chain2) なので、素材と本編にまたがってもよい。
+    # 合体はデコード距離が上限を超えない場合に限る。距離は入力
+    # (src) ごとに測る: グループ内でその src の最初のクリップの
+    # 本体開始から、当該クリップの本体開始まで (+シーク余裕 0.5秒)。
     groups = []
+    group_first = []  # グループごとに {src: 最初のクリップの本体開始}
     for k in range(m):
         body_len = lens[k] - dbefore[k] - (dbefore[k + 1] if k < m - 1 else 0.0)
+        src = clips[k]["src"]
+        start_k = clips[k]["a"] + dbefore[k]
+        merge = False
         if groups and body_len < min_body:
+            firsts = group_first[-1]
+            merge = (src not in firsts
+                     or (start_k - firsts[src]) + 0.5 <= _DECODE_DISTANCE_MAX)
+        if merge:
             groups[-1].append(k)
+            if src not in group_first[-1]:
+                group_first[-1][src] = start_k
         else:
             groups.append([k])
+            group_first.append({src: start_k})
     while len(groups) > 1:
         g = groups[0]
         out_len = (sum(lens[k] for k in g) - dbefore[g[0]]
@@ -703,7 +853,24 @@ def _build_unified(plan, thumb, output, cfg, enc_args, progress_cb, workdir,
                    - sum(dbefore[k] for k in g[1:]))
         if out_len >= min_body:
             break
-        groups[0] = g + groups.pop(1)
+        merged = g + groups[1]
+        firsts = dict(group_first[0])
+        over = False
+        for k in groups[1]:
+            src = clips[k]["src"]
+            start_k = clips[k]["a"] + dbefore[k]
+            if src in firsts:
+                if (start_k - firsts[src]) + 0.5 > _DECODE_DISTANCE_MAX:
+                    over = True
+                    break
+            else:
+                firsts[src] = start_k
+        if over:
+            break
+        groups[0] = merged
+        group_first[0] = firsts
+        groups.pop(1)
+        group_first.pop(1)
 
     units = []  # ("group", [clip...]) | ("trans", 次クリップの index)
     for gi, g in enumerate(groups):
@@ -719,6 +886,22 @@ def _build_unified(plan, thumb, output, cfg, enc_args, progress_cb, workdir,
                 - (dbefore[g[-1] + 1] if g[-1] < m - 1 else 0.0)
                 - sum(dbefore[k] for k in g[1:]))
 
+    def _split_input(src, a, b):
+        """区間 (a, b) 専用の (入力仕様, シーク秒) を返す。
+        ファイル入力は区間直前までシークし、読み取り長も区間に
+        制限して、デコーダが自区間より先を読まないようにする。"""
+        if src == "video":
+            seek = max(0.0, a - 0.5)
+            return ({"kind": "file", "path": video, "audio": has_audio,
+                     "seek": seek, "dur": (b - seek) + 0.5,
+                     "hwaccel": hwaccel}, seek)
+        if asset_type == "video":
+            seek = max(0.0, a - 0.5)
+            return ({"kind": "file", "path": Path(thumb),
+                     "audio": asset_has_audio, "seek": seek,
+                     "dur": (b - seek) + 0.5}, seek)
+        return ({"kind": "image", "path": Path(thumb), "audio": False}, 0.0)
+
     def unit_inputs_and_segments(u):
         """ユニット描画用の (inputs, segments, ds) を組み立てる。
         入力ごとに入力シークを決め、segments の時刻をシーク後に直す。"""
@@ -729,6 +912,15 @@ def _build_unified(plan, thumb, output, cfg, enc_args, progress_cb, workdir,
             raw = [(pc["src"], pc["b"] - d, pc["b"]),
                    (nc["src"], nc["a"], nc["a"] + d)]
             ds = [d] if d > 0 else []
+            # つなぎ目断片は区間ごとに入力を分ける。同一入力への
+            # 2区間 trim + xfade では、ギャップ (カット区間) の長さに
+            # 比例してデコード済みフレームがキューに溜まるため。
+            inputs, segments = [], []
+            for src, a, b in raw:
+                spec, seek = _split_input(src, a, b)
+                inputs.append(spec)
+                segments.append((len(inputs) - 1, a - seek, b - seek))
+            return inputs, segments, ds
         else:
             g = u[1]
             raw = []
