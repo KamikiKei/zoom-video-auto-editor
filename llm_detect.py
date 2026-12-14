@@ -304,13 +304,13 @@ class GeminiClient:
         self.model = model or os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL
         self.timeout = timeout
 
-    def _generate(self, prompt, schema):
+    def _generate(self, prompt, schema, max_output_tokens=8192):
         body = {
             "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": {
                 "temperature": 0.2,
-                "maxOutputTokens": 8192,
+                "maxOutputTokens": max_output_tokens,
                 # structured output: JSON モード + スキーマで形状を強制
                 "responseMimeType": "application/json",
                 "responseSchema": schema,
@@ -353,7 +353,10 @@ class GeminiClient:
         prompt = template.format(
             cues=format_cues(cues),
             presenters="、".join(presenter_names or []) or "不明")
-        return _extract_json_object(self._generate(prompt, BOUNDARY_SCHEMA))
+        # 答えは小さい JSON 1つ。出力上限を絞って長考による
+        # タイムアウト (2026-12-14 あたま判定で発生) を抑える
+        return _extract_json_object(
+            self._generate(prompt, BOUNDARY_SCHEMA, max_output_tokens=1024))
 
 
 def _extract_json_array(text: str):
@@ -568,24 +571,56 @@ def detect_boundaries(cues, client, presenter_names=None,
     tail_cues = [c for c in indexed if float(c["end"]) > tail_limit] \
         or indexed[-1:]
 
+    def _boundary_call(side, cs):
+        """通常形でリトライし、尽きたら軽量形で最後に1回だけ叩く。
+
+        同じ形のリトライは同じタイムアウトを繰り返しやすい
+        (2026-12-14 あたま判定)。軽量形は範囲を境界の近くに絞り、
+        各キューのテキストを160文字に切り詰めたもので、境界の
+        判断には要旨で足りる。フォールバック (従来推定) よりは
+        境界に近い判定が取れる見込みで、最後の手段として使う。
+        戻り値は (生の判定, 軽量形で成功したか)。
+        """
+        try:
+            raw, _attempts = _call_with_retry(
+                lambda: client.detect_boundary(cs, side, presenter_names),
+                retries, retry_backoff, f"境界判定({side})")
+            return raw, False
+        except Exception as e:  # noqa: BLE001
+            if not _is_retryable(e):
+                raise
+            if side == "head":
+                limit = float(hint_start) + 180.0 if hint_start is not None \
+                    else first_start + 600.0
+                narrowed = [c for c in cs if float(c["start"]) <= limit]
+            else:
+                narrowed = [c for c in cs
+                            if float(c["end"]) >= last_end - 600.0]
+            light = [dict(c, text=(c.get("text") or "")[:160])
+                     for c in (narrowed or cs)]
+            if light == cs:
+                raise
+            print(f"境界判定({side}): 軽量形 (範囲を絞りテキスト切り詰め) で"
+                  f"最後に1回試します", flush=True)
+            raw = client.detect_boundary(light, side, presenter_names)
+            return raw, True
+
     jobs = {"head": head_cues, "tail": tail_cues}
     results = {}
     errors = {}
+    degraded = []
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = {
-            pool.submit(
-                _call_with_retry,
-                lambda side=side, cs=cs: client.detect_boundary(
-                    cs, side, presenter_names),
-                retries, retry_backoff,
-                f"境界判定({side})"): side
+            pool.submit(_boundary_call, side, cs): side
             for side, cs in jobs.items()
         }
         for fut in as_completed(futures):
             side = futures[fut]
             try:
-                raw, _attempts = fut.result()
+                raw, was_degraded = fut.result()
                 results[side] = raw
+                if was_degraded:
+                    degraded.append(side)
             except Exception as e:  # noqa: BLE001 - 片側の失敗は吸収する
                 errors[side] = e
                 print(f"境界判定({side}) は失敗しました: {str(e)[:100]}",
@@ -593,6 +628,8 @@ def detect_boundaries(cues, client, presenter_names=None,
     if stats is not None:
         stats["head_ok"] = "head" in results
         stats["tail_ok"] = "tail" in results
+        if degraded:
+            stats["degraded"] = sorted(degraded)
         if errors:
             stats["errors"] = {s: str(e)[:200] for s, e in errors.items()}
 

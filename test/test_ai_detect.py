@@ -572,6 +572,44 @@ def test_gemini_boundary_fake_http():
     gen = captured["body"]["generationConfig"]
     check("gemini-boundary: structured output (オブジェクト) を使う",
           gen.get("responseSchema", {}).get("type") == "OBJECT")
+    check("gemini-boundary: 出力上限を絞って長考タイムアウトを抑える",
+          gen.get("maxOutputTokens") == 1024, str(gen.get("maxOutputTokens")))
+
+
+def test_boundary_degraded_retry():
+    # 通常形 (長いテキスト) ではタイムアウトし、軽量形でだけ通るクライアント。
+    # あたま判定が同じ形のリトライで尽きても、軽量形で回収できることを見る
+    cues = [
+        {"start": 0.0, "end": 5.0, "speaker": "運営",
+         "text": "ご紹介します。" + "あ" * 300},
+        {"start": 5.0, "end": 8.0, "speaker": "登壇者",
+         "text": "よろしくお願いします。" + "い" * 300},
+        {"start": 8.0, "end": 16.0, "speaker": "登壇者",
+         "text": "本日はRAGの評価について話します。" + "う" * 300},
+        {"start": 16.0, "end": 80.0, "speaker": "登壇者",
+         "text": "まず評価指標の定義から説明します。" + "え" * 300},
+        {"start": 80.0, "end": 85.0, "speaker": "登壇者",
+         "text": "ありがとうございました。"},
+    ]
+
+    class FlakyHeadClient(llm_detect.MockLLMClient):
+        name = "flaky-head"
+
+        def detect_boundary(self, cs, side, presenter_names=None):
+            if side == "head" and any(len(c.get("text") or "") > 160
+                                      for c in cs):
+                raise TimeoutError("read timeout")
+            return super().detect_boundary(cs, side, presenter_names)
+
+    stats = {}
+    bounds = llm_detect.detect_boundaries(
+        cues, FlakyHeadClient(), presenter_names=["登壇者"],
+        hint_start=5.0, hint_end=85.0, retry_backoff=0, stats=stats)
+    check("boundary-degraded: あたまは軽量形で回収できる",
+          bounds["start"] is not None and bounds["start"]["start"] == 8.0,
+          str(bounds))
+    check("boundary-degraded: 軽量形を使ったことが stats に残る",
+          stats.get("degraded") == ["head"], str(stats))
 
 
 def test_prompt_design():
@@ -599,6 +637,7 @@ def main():
     test_boundary_mock()
     test_parallel_and_retry()
     test_gemini_boundary_fake_http()
+    test_boundary_degraded_retry()
     test_prompt_design()
     if FAILED:
         print(f"\nAI DETECT TEST FAILED: {FAILED}")
