@@ -1042,9 +1042,13 @@ def compute_plan(input_video: Path, cfg: dict, transcript_path=None, thumb=None,
     カット候補は candidates に集められ、有効なものだけが保持区間から
     差し引かれる。候補の出所 (source) は:
       silence: 無音検出 / ops・other: デフォルト保持ポリシー (登壇者以外)
-      llm: LLM検出 (llm_detect) / user: 人間が付けたカット
-    llm_client が渡されれば LLM検出も行い、結果 (ok/skipped/failed) は
-    plan["llm_detection"] に記録する。失敗しても plan は作り続ける。
+      llm: LLM検出 / phrase: 定型フレーズ検出 (llm_detect) /
+      user: 人間が付けたカット
+    llm_client が渡されれば、境界判定 (あたま=本題開始 / おしり=本題+質疑応答
+    終了。原則は登壇+質疑応答だけ残す) と LLM検出を行い、結果
+    (ok/skipped/failed) は plan["llm_detection"] と plan["boundary"] に
+    記録する。ユーザーが cfg で明示した開始/終了は境界判定で上書きしない。
+    失敗しても plan は作り続ける (境界は従来推定にフォールバック)。
     """
     input_video = Path(input_video)
     info = probe(input_video)
@@ -1107,12 +1111,107 @@ def compute_plan(input_video: Path, cfg: dict, transcript_path=None, thumb=None,
         trim_source = "default"
     if cfg.get("end") is not None:
         end = parse_time(cfg["end"])
+        end_source = "config"
     else:
         end = total - parse_time(cfg.get("trim_tail", 0))
+        end_source = "config" if parse_time(cfg.get("trim_tail", 0)) else "default"
     if end - trim_start <= 0:
         raise ValueError(
             f"本編が0秒以下です (total={total:.1f}s, start={trim_start}, end={end})")
-    _progress(f"開始点 {_mmss(trim_start)} / 終了点 {_mmss(end)} を決めました")
+    _progress(f"開始点 {_mmss(trim_start)} / 終了点 {_mmss(end)} を決めました"
+              "（境界判定の前）")
+
+    # --- 境界判定 (あたま / おしり) ---
+    # 原則: 残すのは登壇 (本題) と質疑応答の中身だけ。LLM が冒頭と末尾を
+    # 読んで本題の開始/終了を判定し、挨拶・確認・段取り・締め・解散を
+    # 境界の外へ出す。ユーザーが明示した開始/終了は上書きしない。
+    # 判定が使えない/確信が低い/移動量が大きすぎる側は、従来推定
+    # (開始=登壇者の最初の発言、終了=録画末尾) にフォールバックする。
+    boundary_info = {"status": "skipped",
+                     "detail": ("LLMクライアント未指定" if llm_client is None
+                                else "transcript がありません" if not cues
+                                else "cfg で無効化されています")}
+    if llm_client is not None and cues and cfg.get("boundary_detect", True):
+        sys.path.insert(0, str(Path(__file__).parent))
+        import llm_detect
+        names = (speakers or {}).get("names") or {}
+        presenter_names = [names[str(p)] for p in presenters
+                           if str(p) in names]
+        bstats = {}
+        try:
+            _progress("境界判定を行います（あたま=本題開始 / "
+                      "おしり=本題+質疑応答の終了）…")
+            bounds = llm_detect.detect_boundaries(
+                cues, llm_client, presenter_names=presenter_names,
+                hint_start=trim_start, hint_end=end, stats=bstats)
+        except Exception as e:  # noqa: BLE001 - 判定失敗でも plan は作る
+            bounds = {"start": None, "end": None}
+            bstats = {"errors": {"boundary": str(e)[:200]}}
+        fallback_start, fallback_end = trim_start, end
+        fallback_trim_source, fallback_end_source = trim_source, end_source
+        fallback_dur = fallback_end - fallback_start
+        applied = {}
+        # あたま: 確信度0.5以上、登壇者の発話、開始を15分超後ろへ
+        # 動かさない、を満たす場合だけ採用する
+        b_start = bounds.get("start")
+        if b_start and trim_source != "config":
+            ok = (b_start["confidence"] >= 0.5
+                  and (not presenter_names
+                       or b_start.get("speaker") in presenter_names)
+                  and b_start["start"] <= fallback_start + 900.0
+                  and b_start["start"] < fallback_end)
+            applied["start"] = {**b_start, "applied": bool(ok),
+                                "fallback": round(fallback_start, 3)}
+            if ok:
+                trim_start = float(b_start["start"])
+                trim_source = "llm-boundary"
+        elif b_start:
+            applied["start"] = {**b_start, "applied": False,
+                                "fallback": round(fallback_start, 3),
+                                "detail": "ユーザーが開始点を明示しているため不採用"}
+        # おしり: 確信度0.5以上、終了を30分超前へ動かさない場合だけ採用
+        b_end = bounds.get("end")
+        if b_end and end_source != "config":
+            cand_end = min(float(b_end["end"]), total)
+            ok = (b_end["confidence"] >= 0.5
+                  and cand_end >= fallback_end - 1800.0
+                  and cand_end > trim_start)
+            applied["end"] = {**b_end, "end": round(cand_end, 3),
+                              "applied": bool(ok),
+                              "fallback": round(fallback_end, 3)}
+            if ok:
+                end = cand_end
+                end_source = "llm-boundary"
+        elif b_end:
+            applied["end"] = {**b_end, "applied": False,
+                              "fallback": round(fallback_end, 3),
+                              "detail": "ユーザーが終了点を明示しているため不採用"}
+        # 本題を食い過ぎる判定への保険: 残りが短すぎる場合は
+        # 確信度が低い側から境界を戻す
+        min_dur = 0.35 * fallback_dur
+        if end - trim_start < min_dur:
+            sides = [side for side in ("start", "end")
+                     if applied.get(side, {}).get("applied")]
+            sides.sort(key=lambda side: applied[side]["confidence"])
+            for side in sides:
+                if end - trim_start >= min_dur:
+                    break
+                applied[side]["applied"] = False
+                applied[side]["detail"] = "残り尺が短すぎるため不採用"
+                if side == "start":
+                    trim_start = fallback_start
+                    trim_source = fallback_trim_source
+                else:
+                    end, end_source = fallback_end, fallback_end_source
+        boundary_info = {
+            "status": "ok" if (bstats.get("head_ok")
+                               or bstats.get("tail_ok")) else "failed",
+            **applied,
+        }
+        if bstats.get("errors"):
+            boundary_info["errors"] = bstats["errors"]
+        _progress(f"境界判定が終わりました（開始点 {_mmss(trim_start)} / "
+                  f"終了点 {_mmss(end)}）")
 
     # --- カット候補 (無音 / 保持ポリシー / LLM検出 / ユーザー) ---
     # 検出された区間はすべて candidates として plan に残し、
@@ -1170,24 +1269,22 @@ def compute_plan(input_video: Path, cfg: dict, transcript_path=None, thumb=None,
         if n_policy:
             _progress(f"登壇者以外の発話をカット候補にしました（{n_policy} 件）")
 
-    # LLM検出 (transcript のもたつき・トラブル・本題外)
+    # フレーズ検出 + LLM検出 (中身のトラブル・段取り・もたつき・本題外)。
+    # フレーズ検出は API 不要なので、LLM が使えない場合でも走らせる。
     llm_status = {"status": "skipped", "detail": "LLMクライアント未指定"}
-    if llm_client is not None:
-        if cues:
+    if cues:
+        sys.path.insert(0, str(Path(__file__).parent))
+        import llm_detect
+        phrase_found = (llm_detect.detect_phrases(cues)
+                        if cfg.get("phrase_detect", True) else [])
+        llm_found = []
+        if llm_client is not None:
             try:
-                sys.path.insert(0, str(Path(__file__).parent))
-                import llm_detect
                 _progress("AI検出を行います…")
                 llm_stats = {}
-                found = llm_detect.detect_ranges(cues, llm_client,
-                                                 stats=llm_stats)
-                for cand in found:
-                    cs = max(cand["start"], trim_start)
-                    ce = min(cand["end"], end)
-                    if ce - cs > 0.05:
-                        _add_candidate({**cand, "start": round(cs, 3),
-                                        "end": round(ce, 3)})
-                llm_status = {"status": "ok", "count": len(found),
+                llm_found = llm_detect.detect_ranges(cues, llm_client,
+                                                     stats=llm_stats)
+                llm_status = {"status": "ok", "count": len(llm_found),
                               "client": getattr(llm_client, "name", "unknown")}
                 if llm_stats.get("partial"):
                     # 一部の窓だけ失敗した場合は、その旨を detail に残す
@@ -1195,16 +1292,27 @@ def compute_plan(input_video: Path, cfg: dict, transcript_path=None, thumb=None,
                         f"{llm_stats['windows_total']}窓中"
                         f"{llm_stats['windows_ok']}窓成功"
                         f"（{llm_stats['windows_failed']}窓は失敗したため未検出）")
-                    _progress(f"AI検出が終わりました（候補 {len(found)} 件、"
+                    _progress(f"AI検出が終わりました（候補 {len(llm_found)} 件、"
                               f"{llm_status['detail']}）")
                 else:
-                    _progress(f"AI検出が終わりました（候補 {len(found)} 件）")
+                    _progress(f"AI検出が終わりました（候補 {len(llm_found)} 件）")
             except Exception as e:  # noqa: BLE001 - 検出失敗でも plan は作る
                 _progress(f"AI検出は失敗しました（plan はそのまま続けます）: "
                           f"{str(e)[:120]}")
                 llm_status = {"status": "failed", "detail": str(e)[:200]}
-        else:
-            llm_status = {"status": "skipped", "detail": "transcript がありません"}
+        # フレーズ候補と LLM 候補の重複を排除してから候補に入れる
+        for cand in llm_detect.merge_candidates(phrase_found + llm_found):
+            cs = max(cand["start"], trim_start)
+            ce = min(cand["end"], end)
+            if ce - cs > 0.05:
+                _add_candidate({**cand, "start": round(cs, 3),
+                                "end": round(ce, 3)})
+        llm_status["phrase_count"] = len(phrase_found)
+        llm_status["boundary"] = boundary_info
+        if phrase_found:
+            _progress(f"フレーズ検出で {len(phrase_found)} 件の候補を追加しました")
+    elif llm_client is not None:
+        llm_status = {"status": "skipped", "detail": "transcript がありません"}
 
     # 明示カット (ユーザー / LLM): [trim_start, end] に収まるものだけ有効
     user_cuts = []
@@ -1219,6 +1327,11 @@ def compute_plan(input_video: Path, cfg: dict, transcript_path=None, thumb=None,
     llm_cuts = []
     for u in cfg.get("llm_cuts") or []:
         us, ue = max(float(u[0]), trim_start), min(float(u[1]), end)
+        # フレーズ/LLM候補として再検出済みの区間は二重に候補化しない
+        if any(c["enabled"] and min(ue, c["end"]) - max(us, c["start"])
+               >= 0.5 * (ue - us) for c in candidates):
+            llm_cuts.append((us, ue))
+            continue
         if ue - us > 0.05:
             llm_cuts.append((us, ue))
             candidates.append({"start": round(us, 3), "end": round(ue, 3),
@@ -1274,6 +1387,8 @@ def compute_plan(input_video: Path, cfg: dict, transcript_path=None, thumb=None,
         "trim_start": trim_start,
         "end": end,
         "trim_start_source": trim_source,
+        "end_source": end_source,
+        "boundary": boundary_info,
         "speakers": speakers,
         "presenters": presenters,
         "keep_policy": {
@@ -1721,6 +1836,10 @@ def _plan_cli(argv):
                     help="LLM検出を行う (クライアントは環境変数から選択: llm_detect.get_client_from_env)")
     ap.add_argument("--mock-llm", action="store_true",
                     help="LLM検出にモッククライアントを使う (テスト・デモ用)")
+    ap.add_argument("--no-boundary-detect", action="store_true",
+                    help="境界判定 (あたま/おしりの本題判定) を無効化")
+    ap.add_argument("--no-phrase-detect", action="store_true",
+                    help="定型フレーズ検出を無効化")
     args = ap.parse_args(argv)
 
     cfg = _load_cfg(args)
@@ -1735,6 +1854,10 @@ def _plan_cli(argv):
         cfg["silence_cut"] = True
     if args.no_keep_presenters_only:
         cfg["keep_presenters_only"] = False
+    if args.no_boundary_detect:
+        cfg["boundary_detect"] = False
+    if args.no_phrase_detect:
+        cfg["phrase_detect"] = False
 
     llm_client = None
     if args.mock_llm:

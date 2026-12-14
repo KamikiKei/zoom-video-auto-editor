@@ -65,6 +65,8 @@ HTML = r"""<!DOCTYPE html>
   .tl-seg.is-cand.is-user{box-shadow:inset 0 0 0 2px #e6a817,inset 0 -3px 0 rgba(20,40,80,.55)}
   /* 候補の出所は上端の帯で区別する (title属性に理由も出る) */
   .tl-seg.is-llm{box-shadow:inset 0 3px 0 #8e44ad}
+  .tl-seg.is-phrase{box-shadow:inset 0 3px 0 #16a085}
+  .tl-seg.is-cand.is-phrase{box-shadow:inset 0 0 0 2px #e6a817,inset 0 3px 0 #16a085}
   .tl-seg.is-ops{box-shadow:inset 0 3px 0 #14406e}
   .tl-seg.is-other{box-shadow:inset 0 3px 0 #5a5a5a}
   .tl-seg.is-cand.is-llm{box-shadow:inset 0 0 0 2px #e6a817,inset 0 3px 0 #8e44ad}
@@ -107,7 +109,7 @@ HTML = r"""<!DOCTYPE html>
       <div id="tlPlayhead"></div>
       <div id="tlStartMarker"></div>
     </div></div>
-    <div class="msg" style="margin-top:6px">タイムライン（1本）：色＝話者（灰色＝話者なし）、斜線＋暗い区間＝カット、黄色枠＝カット候補だけど残す。候補の出所は上端の帯の色で区別します（紫＝AI検出、濃青＝運営の発話、灰＝登壇者以外の発話）。区間にマウスを乗せると候補の理由が表示されます。区間をタップ（クリック）すると 消す⇔残す が切り替わり、その位置を再生します。残す区間もタップでカットにできます（もう一度タップで戻ります）。緑＝開始点（ドラッグで移動）。ボタン／スライダー／Ctrl+ホイールで拡大縮小。</div>
+    <div class="msg" style="margin-top:6px">タイムライン（1本）：色＝話者（灰色＝話者なし）、斜線＋暗い区間＝カット、黄色枠＝カット候補だけど残す。候補の出所は上端の帯の色で区別します（紫＝AI検出、緑＝フレーズ検出、濃青＝運営の発話、灰＝登壇者以外の発話）。区間にマウスを乗せると候補の理由が表示されます。区間をタップ（クリック）すると 消す⇔残す が切り替わり、その位置を再生します。残す区間もタップでカットにできます（もう一度タップで戻ります）。緑＝開始点（ドラッグで移動）。ボタン／スライダー／Ctrl+ホイールで拡大縮小。</div>
   </div>
   <div style="height:10px"></div>
   <div class="drop" id="thumbDrop">OP/ED素材（画像 or 動画）をドロップ / クリックで選択<input type="file" id="thumbFile" accept="image/*,video/*" class="hidden"></div>
@@ -147,7 +149,7 @@ HTML = r"""<!DOCTYPE html>
     <label><input type="number" id="silenceSec" value="3" step="0.5" min="1" style="width:60px"> 秒以上の無音を除去</label>
   </div>
   <div id="cutWrap" class="hidden">
-    <div class="msg">カット候補は上のタイムラインに表示されます。斜線の区間が「切る」、黄色枠は「候補だけど残す」。候補には無音のほか、文字起こしがある場合は「運営など登壇者以外の発話」と「AI検出（もたつき・トラブル）」も最初から入ります（デフォルトで残すのは登壇者の発話のみ）。区間をタップ（クリック）すると 消す⇔残す が切り替わり、その位置を再生して確認できます（画面共有中の音声など、消したくない区間はタップして残してください）。残す区間もタップすればカットにできます。</div>
+    <div class="msg">カット候補は上のタイムラインに表示されます。斜線の区間が「切る」、黄色枠は「候補だけど残す」。候補には無音のほか、文字起こしがある場合は「運営など登壇者以外の発話」と「AI検出（トラブル・段取り・もたつき）」と定型フレーズ検出も最初から入ります（デフォルトで残すのは登壇者の発話のみ）。区間をタップ（クリック）すると 消す⇔残す が切り替わり、その位置を再生して確認できます（画面共有中の音声など、消したくない区間はタップして残してください）。残す区間もタップすればカットにできます。</div>
     <div class="row"><button class="sub" id="refetchCutsBtn">カット候補を再検出</button><span class="msg" id="cutMsg"></span></div>
   </div>
 </div>
@@ -347,7 +349,7 @@ async function loadSilences(){
           return n;
         });
         const keep=cutCandidates.filter(c=>c.source==='user'
-          ||(c.source==='llm'&&!fetched.some(n=>n.source==='llm'&&Math.abs(n.start-c.start)<0.6&&Math.abs(n.end-c.end)<0.6)));
+          ||((c.source==='llm'||c.source==='phrase')&&!fetched.some(n=>(n.source==='llm'||n.source==='phrase')&&Math.abs(n.start-c.start)<0.6&&Math.abs(n.end-c.end)<0.6)));
         cutCandidates=fetched.concat(keep);
         break;
       }
@@ -424,6 +426,7 @@ function renderLane(){
     if(cand&&!cand.enabled) cls+=' is-cand';
     if(cand&&cand.source==='user') cls+=' is-user';
     if(cand&&cand.source==='llm') cls+=' is-llm';
+    if(cand&&cand.source==='phrase') cls+=' is-phrase';
     if(cand&&cand.source==='ops') cls+=' is-ops';
     if(cand&&cand.source==='other') cls+=' is-other';
     if(cand) cls+=' tl-candblk';
@@ -432,7 +435,7 @@ function renderLane(){
     const nm=sp==null?'話者なし':((diar.names&&diar.names[sp])||('話者'+(Number(sp)+1)));
     const state=!cand?'残す':(cand.enabled?'カット':'候補だけど残す');
     const kindTxt=cand?(cand.source==='user'?'タップで追加したカット'
-      : cand.source==='llm'?('AI検出候補'+(cand.kind?': '+({trouble:'トラブル対応',fumbling:'もたつき',offtopic:'本題外'})[cand.kind]||cand.kind:''))
+      : (cand.source==='llm'||cand.source==='phrase')?((cand.source==='phrase'?'フレーズ検出候補':'AI検出候補')+(cand.kind?': '+({trouble:'トラブル対応',logistics:'段取り',fumbling:'もたつき',offtopic:'本題外'})[cand.kind]||cand.kind:''))
       : cand.source==='ops'?'運営の発話（デフォルトでカット候補）'
       : cand.source==='other'?'登壇者以外の発話（デフォルトでカット候補）'
       : '無音候補'):'';
@@ -535,7 +538,7 @@ $('runBtn').onclick=async()=>{
       presenters:selectedPresenters(),
       disabled_cuts:cutCandidates.filter(c=>!c.enabled&&c.source!=='user').map(c=>[c.start,c.end]),
       user_cuts:cutCandidates.filter(c=>c.enabled&&c.source==='user').map(c=>[c.start,c.end]),
-      llm_cuts:cutCandidates.filter(c=>c.enabled&&c.source==='llm').map(c=>[c.start,c.end])})});
+      llm_cuts:cutCandidates.filter(c=>c.enabled&&(c.source==='llm'||c.source==='phrase')).map(c=>[c.start,c.end])})});
     const bar=$('procProg'); bar.classList.remove('hidden'); bar.value=0;
     $('runMsg').textContent='編集中… 0%（この間、黒い画面は閉じないでください）';
     while(true){
@@ -830,8 +833,9 @@ class Handler(BaseHTTPRequestHandler):
         """カット候補の検出を非同期で走らせる (stage は触らない)。
 
         無音候補に加え、文字起こしがあればデフォルト保持ポリシーの候補
-        (登壇者以外の発話: source=ops/other) と、LLM検出の候補
-        (もたつき・トラブル・本題外: source=llm) も返す。ポリシー候補の
+        (登壇者以外の発話: source=ops/other)、定型フレーズ検出の候補
+        (source=phrase) と、LLM検出の候補
+        (トラブル・段取り・もたつき・本題外: source=llm) も返す。ポリシー候補の
         生成規則は edit.compute_plan と同じ (edit._policy_candidates)。
         LLM検出は APIキーが無ければスキップし、失敗しても他の候補は返す。
         検出ステータスは JOBS[job_id]["llm_detection"] に記録する
@@ -875,31 +879,44 @@ class Handler(BaseHTTPRequestHandler):
                         cands.sort(key=lambda c: c["start"])
                     except Exception:  # noqa: BLE001
                         pass  # ポリシー候補が作れなくても無音候補は返す
-                    # LLM検出 (もたつき・トラブル・本題外)。97分級の
-                    # transcript では窓分割で複数回のAPIコールになり時間が
-                    # かかるが、この関数は非同期スレッドで動くので待ってよい
+                    # フレーズ検出 (API不要) + LLM検出 (トラブル・段取り・
+                    # もたつき・本題外)。97分級の transcript では窓分割で
+                    # 複数回のAPIコールになり時間がかかるが、この関数は
+                    # 非同期スレッドで動くので待ってよい
+                    phrase_found = []
                     try:
                         import llm_detect
+                        phrase_found = (llm_detect.detect_phrases(cues)
+                                        if cues else [])
                         client = llm_detect.get_client_from_env()
                         if client is None:
                             llm_status = {
                                 "status": "skipped",
                                 "detail": "APIキー未設定 (GEMINI_API_KEY)"}
+                            detected = []
                         elif not cues:
                             llm_status = {
                                 "status": "skipped",
                                 "detail": "transcript を読めませんでした"}
+                            detected = []
                         else:
                             detected = llm_detect.detect_ranges(cues, client)
-                            for cand in detected:
-                                cands.append({**cand, "enabled": True})
-                            cands.sort(key=lambda c: c["start"])
                             llm_status = {
                                 "status": "ok", "count": len(detected),
                                 "client": getattr(client, "name", "unknown")}
+                        for cand in llm_detect.merge_candidates(
+                                phrase_found + detected):
+                            cands.append({**cand, "enabled": True})
+                        cands.sort(key=lambda c: c["start"])
+                        llm_status["phrase_count"] = len(phrase_found)
                     except Exception as e:  # noqa: BLE001
                         llm_status = {"status": "failed",
-                                      "detail": str(e)[:200]}
+                                      "detail": str(e)[:200],
+                                      "phrase_count": len(phrase_found)}
+                        # LLM が失敗してもフレーズ候補は返す
+                        for cand in phrase_found:
+                            cands.append({**cand, "enabled": True})
+                        cands.sort(key=lambda c: c["start"])
                 with LOCK:
                     JOBS[job_id]["silences"] = cands
                     JOBS[job_id]["llm_detection"] = llm_status

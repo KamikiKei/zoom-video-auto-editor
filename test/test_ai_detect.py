@@ -9,6 +9,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import urllib.error
 import tempfile
 import urllib.request
 from pathlib import Path
@@ -100,9 +102,11 @@ def test_windowing_and_merge():
     class CountingMock(llm_detect.MockLLMClient):
         def __init__(self):
             self.windows = 0
+            self.lock = threading.Lock()
 
         def detect_window(self, w):
-            self.windows += 1
+            with self.lock:
+                self.windows += 1
             return super().detect_window(w)
 
     client = CountingMock()
@@ -238,8 +242,16 @@ def test_compute_plan_integration():
                                  thumb=thumb,
                                  llm_client=llm_detect.MockLLMClient())
     srcs = {c["source"] for c in plan["silence"]["candidates"]}
-    check("plan: ops / other / llm の候補が最初から入る",
-          {"ops", "other", "llm"} <= srcs, str(srcs))
+    check("plan: ops / other / phrase の候補が最初から入る (llmと重複排除)",
+          {"ops", "other", "phrase"} <= srcs, str(srcs))
+    check("plan: 境界判定でおしり (トラブル発話) が終了点の外に出る",
+          plan["end"] == 16.0 and plan["end_source"] == "llm-boundary"
+          and plan["boundary"]["end"]["applied"] is True,
+          str(plan["boundary"]))
+    check("plan: 境界判定の開始点は本題宣言の頭",
+          plan["trim_start"] == 3.0
+          and plan["boundary"]["start"]["applied"] is True,
+          str(plan["boundary"]))
     check("plan: llm_detection が ok で件数つき",
           plan["llm_detection"]["status"] == "ok"
           and plan["llm_detection"]["count"] >= 1, str(plan["llm_detection"]))
@@ -257,10 +269,10 @@ def test_compute_plan_integration():
                                   thumb=thumb,
                                   llm_client=llm_detect.MockLLMClient())
     dis = {c["source"] for c in plan2["silence"]["candidates"] if not c["enabled"]}
-    check("plan: disabled_cuts で ops と llm の候補が無効化される",
-          {"ops", "llm"} <= dis, str(plan2["silence"]["candidates"]))
-    check("plan: 無効化した区間は保持に戻る",
-          plan2["silence"]["keeps"] == [[3.0, 13.0], [16.0, 20.0]],
+    check("plan: disabled_cuts で ops と phrase の候補が無効化される",
+          {"ops", "phrase"} <= dis, str(plan2["silence"]["candidates"]))
+    check("plan: 無効化した区間は保持に戻る (境界の外は戻らない)",
+          plan2["silence"]["keeps"] == [[3.0, 13.0]],
           str(plan2["silence"]["keeps"]))
 
     # ポリシー無効化フラグ
@@ -273,8 +285,9 @@ def test_compute_plan_integration():
     check("plan: クライアント未指定なら llm_detection は skipped",
           plan3["llm_detection"]["status"] == "skipped",
           str(plan3["llm_detection"]))
-    check("plan: ポリシーOFFでは全区間が保持",
-          plan3["silence"]["keeps"] == [[3.0, 20.0]],
+    check("plan: LLMなしでもフレーズ検出は走る",
+          "phrase" in srcs3
+          and plan3["silence"]["keeps"] == [[3.0, 10.0], [13.0, 16.0]],
           str(plan3["silence"]["keeps"]))
 
     # LLMが失敗しても plan は作れる
@@ -307,11 +320,15 @@ def test_partial_window_failure():
 
         def __init__(self):
             self.windows = 0
+            self.lock = threading.Lock()
 
         def detect_window(self, w):
-            self.windows += 1
-            if self.windows == 2:
-                raise TimeoutError("read timeout")
+            with self.lock:
+                self.windows += 1
+            # 窓3 (先頭キュー index 90) だけ決定的に失敗させる
+            # (RuntimeError はリトライ対象外。リトライは別テストで検証)
+            if w and w[0]["index"] == 90:
+                raise RuntimeError("window down")
             return super().detect_window(w)
 
     client = FlakyClient()
@@ -369,6 +386,206 @@ def test_partial_window_failure():
           str(det))
 
 
+
+def test_phrase_detection():
+    cues = [
+        {"start": 0.0, "end": 3.0, "speaker": "登壇者",
+         "text": "画面見えてますか。"},
+        {"start": 3.0, "end": 6.0, "speaker": "登壇者",
+         "text": "ちょっとお待ちください。"},
+        {"start": 6.0, "end": 9.0, "speaker": "運営",
+         "text": "質問はチャットに書いてください。"},
+        {"start": 9.0, "end": 15.0, "speaker": "登壇者",
+         "text": "次回は評価手法の詳細について話します。"},
+        {"start": 15.0, "end": 21.0, "speaker": "登壇者",
+         "text": "本日はRAGの評価について話します。"},
+    ]
+    found = llm_detect.detect_phrases(cues)
+    by_start = {c["start"]: c for c in found}
+    check("phrase: 画面確認が trouble 候補になる",
+          by_start.get(0.0, {}).get("kind") == "trouble"
+          and by_start[0.0]["source"] == "phrase", str(found))
+    check("phrase: 待機フレーズも trouble 候補に含まれる (隣接マージ)",
+          by_start.get(0.0, {}).get("end") == 6.0, str(found))
+    check("phrase: チャット指示が logistics 候補になる",
+          by_start.get(6.0, {}).get("kind") == "logistics", str(found))
+    check("phrase: 本題の発話 (次回は〜について) は候補にならない",
+          9.0 not in by_start and 15.0 not in by_start, str(found))
+
+    # LLM候補と重なるフレーズ候補は重複排除される
+    llm = [{"start": 0.0, "end": 3.0, "kind": "trouble", "source": "llm",
+            "reason": "画面確認", "confidence": 0.8}]
+    merged = llm_detect.merge_candidates(found + llm)
+    at0 = [c for c in merged if c["start"] == 0.0]
+    check("phrase: LLM候補との重複は1つにまとまる",
+          len(at0) == 1 and at0[0]["source"] == "phrase", str(merged))
+
+
+def test_boundary_mock():
+    cues = [
+        {"start": 0.0, "end": 5.0, "speaker": "運営",
+         "text": "それでは本日の登壇者をご紹介します。"},
+        {"start": 5.0, "end": 8.0, "speaker": "登壇者",
+         "text": "よろしくお願いします。"},
+        {"start": 8.0, "end": 11.0, "speaker": "登壇者",
+         "text": "画面見えてますか。"},
+        {"start": 11.0, "end": 16.0, "speaker": "登壇者",
+         "text": "○○大学の山田と申します。"},
+        {"start": 16.0, "end": 24.0, "speaker": "登壇者",
+         "text": "本日はRAGの評価について話します。"},
+        {"start": 24.0, "end": 60.0, "speaker": "登壇者",
+         "text": "まず評価指標の定義から説明します。"},
+        {"start": 60.0, "end": 66.0, "speaker": "参加者A",
+         "text": "すみません、質問があります。指標の閾値はどう決めますか。"},
+        {"start": 66.0, "end": 80.0, "speaker": "登壇者",
+         "text": "閾値は検証データの分布から決めます。"},
+        {"start": 80.0, "end": 85.0, "speaker": "運営",
+         "text": "次回のご案内です。connpassをご覧ください。"},
+        {"start": 85.0, "end": 88.0, "speaker": "登壇者",
+         "text": "ありがとうございました。"},
+    ]
+    bounds = llm_detect.detect_boundaries(
+        cues, llm_detect.MockLLMClient(), presenter_names=["登壇者"],
+        hint_start=5.0, hint_end=88.0, retry_backoff=0)
+    check("boundary: あたまは挨拶・確認・自己紹介を過ぎた本題宣言",
+          bounds["start"] is not None and bounds["start"]["start"] == 16.0,
+          str(bounds))
+    check("boundary: おしりは質疑応答の最後の回答まで (締め・案内は外)",
+          bounds["end"] is not None and bounds["end"]["end"] == 80.0,
+          str(bounds))
+
+
+def test_parallel_and_retry():
+    # 4窓に分かれる transcript。バリアで「並列に呼ばれている」ことを検証し、
+    # 各窓の初回はタイムアウト/429で失敗させてリトライで直ることも見る
+    cues = []
+    for i in range(200):
+        cues.append({"start": i * 12.0, "end": i * 12.0 + 5.0,
+                     "speaker": "登壇者", "text": "発表の内容です。"})
+    cues[10]["text"] = "聞こえますか。"
+
+    class RetryClient(llm_detect.MockLLMClient):
+        name = "retry"
+
+        def __init__(self):
+            self.attempts = {}
+            self.lock = threading.Lock()
+            self.barrier = threading.Barrier(4)
+            self.arrivals = 0
+
+        def detect_window(self, w):
+            key = w[0]["index"]
+            with self.lock:
+                self.attempts[key] = self.attempts.get(key, 0) + 1
+                n = self.attempts[key]
+            if n == 1:
+                # 最初の4窓が同時に走っていないとバリアで詰まる (並列の検証)。
+                # 5窓目はワーカーが空いてから走るのでバリア対象外
+                with self.lock:
+                    self.arrivals += 1
+                    arrival = self.arrivals
+                if arrival <= 4:
+                    self.barrier.wait(timeout=10)
+                if key % 2 == 0:
+                    raise TimeoutError("read timeout")
+                raise urllib.error.HTTPError(
+                    "https://example.invalid", 429, "Too Many Requests",
+                    None, None)
+            return super().detect_window(w)
+
+    client = RetryClient()
+    stats = {}
+    found = llm_detect.detect_ranges(cues, client, window_sec=600,
+                                     overlap_sec=60, stats=stats,
+                                     max_workers=4, retry_backoff=0)
+    check("parallel: 窓が並列に呼ばれ、全窓がリトライで成功する",
+          stats.get("windows_failed") == 0
+          and stats.get("windows_ok") == stats.get("windows_total")
+          and stats.get("window_retries", 0) >= 4, str(stats))
+    check("parallel: リトライ後も候補が取れる",
+          any(c["kind"] == "trouble" and c["start"] == 120.0
+              for c in found), str(found))
+
+    # リトライ対象外のエラーは再試行しない
+    class NoRetryClient(llm_detect.MockLLMClient):
+        name = "no-retry"
+
+        def __init__(self):
+            self.calls = 0
+            self.lock = threading.Lock()
+
+        def detect_window(self, w):
+            with self.lock:
+                self.calls += 1
+            raise ValueError("bad request")
+
+    client2 = NoRetryClient()
+    raised = False
+    try:
+        llm_detect.detect_ranges(cues[:10], client2, retry_backoff=0)
+    except ValueError:
+        raised = True
+    check("retry: 対象外エラーは再試行せず伝播する",
+          raised and client2.calls == 1, f"calls={client2.calls}")
+
+
+def test_gemini_boundary_fake_http():
+    captured = {}
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            payload = {"candidates": [{"content": {"parts": [{"text": json.dumps(
+                {"cue": 2, "reason": "本題宣言", "confidence": 0.9})} ]}}]}
+            return json.dumps(payload).encode("utf-8")
+
+    def fake_urlopen(req, timeout=None):
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        return FakeResp()
+
+    orig = urllib.request.urlopen
+    urllib.request.urlopen = fake_urlopen
+    try:
+        client = llm_detect.GeminiClient(api_key="test-key", model="gemini-test")
+        cues = [
+            {"start": 0.0, "end": 3.0, "speaker": "運営", "text": "ご紹介します。"},
+            {"start": 3.0, "end": 6.0, "speaker": "登壇者",
+             "text": "画面見えてますか。"},
+            {"start": 6.0, "end": 12.0, "speaker": "登壇者",
+             "text": "本日はRAGの評価について話します。"},
+        ]
+        bounds = llm_detect.detect_boundaries(
+            cues, client, presenter_names=["登壇者"], retry_backoff=0)
+    finally:
+        urllib.request.urlopen = orig
+    prompt = captured["body"]["contents"][0]["parts"][0]["text"]
+    check("gemini-boundary: 境界キューが検証を通って返る",
+          bounds["start"] is not None and bounds["start"]["start"] == 6.0,
+          str(bounds))
+    check("gemini-boundary: プロンプトに原則と具体例が入る",
+          "画面見えてますか" in prompt and "本題" in prompt, prompt[:200])
+    gen = captured["body"]["generationConfig"]
+    check("gemini-boundary: structured output (オブジェクト) を使う",
+          gen.get("responseSchema", {}).get("type") == "OBJECT")
+
+
+def test_prompt_design():
+    t = llm_detect.USER_TEMPLATE
+    check("prompt: 具体例が明記されている",
+          all(w in t for w in ("画面見えてますか", "ちょっとお待ちください",
+                               "チャットに書いてください", "休憩します")))
+    check("prompt: trouble/logistics は短くても拾う bias",
+          "短い発話でも積極的に拾う" in t)
+    check("prompt: 質疑応答の中身は候補にしない",
+          "質疑応答の中身" in t and "候補にしない" in t)
+    check("prompt: logistics が分類にある", "logistics" in llm_detect.KINDS)
+
+
 def main():
     test_mock_detection()
     test_mock_fumbling()
@@ -378,6 +595,11 @@ def main():
     test_policy_candidates()
     test_compute_plan_integration()
     test_partial_window_failure()
+    test_phrase_detection()
+    test_boundary_mock()
+    test_parallel_and_retry()
+    test_gemini_boundary_fake_http()
+    test_prompt_design()
     if FAILED:
         print(f"\nAI DETECT TEST FAILED: {FAILED}")
         return 1
