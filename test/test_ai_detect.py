@@ -573,7 +573,7 @@ def test_gemini_boundary_fake_http():
     check("gemini-boundary: structured output (オブジェクト) を使う",
           gen.get("responseSchema", {}).get("type") == "OBJECT")
     check("gemini-boundary: 出力上限を絞って長考タイムアウトを抑える",
-          gen.get("maxOutputTokens") == 1024, str(gen.get("maxOutputTokens")))
+          gen.get("maxOutputTokens") == 2048, str(gen.get("maxOutputTokens")))
 
 
 def test_boundary_degraded_retry():
@@ -612,6 +612,80 @@ def test_boundary_degraded_retry():
           stats.get("degraded") == ["head"], str(stats))
 
 
+def test_json_tolerance_and_retry():
+    # 回帰防止: おしり境界判定の応答が JSON として解釈できず即失敗し、
+    # 終了点が録画末尾のままになった (2026-12-21 実素材)。
+    # 寛容パース (混入・途中切れの修復・cue救済) と、解釈失敗の
+    # リトライ対象化を確認する。
+    ex = llm_detect._extract_json_object
+    check("json: コードフェンス混入",
+          ex('```json\n{"cue": 3, "reason": "本題", "confidence": 0.9}\n```')
+          ["cue"] == 3)
+    check("json: 前後の説明文混入",
+          ex('判定結果です。{"cue": 4, "reason": "x"} 以上です。')["cue"] == 4)
+    check("json: reason の途中で切れた応答を修復",
+          ex('{"cue": 5, "reason": "質疑応答の最後の回答が含まれるため、こ')
+          ["cue"] == 5)
+    check("json: cue 直後で切れた応答を修復",
+          ex('{"cue": 6, "reason":')["cue"] == 6)
+    check("json: 修復不能でも cue だけ救済",
+          ex('{"cue": 7, "reason": "引用符"が壊れた", "confidence": 0.8}')
+          ["cue"] == 7)
+    raised = False
+    try:
+        ex("判定できませんでした")
+    except llm_detect.LLMResponseError:
+        raised = True
+    check("json: 解釈不能は LLMResponseError (リトライ対象)",
+          raised and llm_detect._is_retryable(
+              llm_detect.LLMResponseError("x")))
+    arr = llm_detect._extract_json_array(
+        '[{"start_cue": 1, "end_cue": 2, "kind": "trouble",'
+        ' "reason": "確認", "confidence": 0.9}, {"start_cue": 3,')
+    check("json: 配列の途中切れでも完全な要素は残る",
+          len(arr) >= 1 and arr[0]["start_cue"] == 1, str(arr))
+
+    # 境界判定: 初回だけ JSON 解釈失敗 → リトライで回復する
+    cues = [
+        {"start": 0.0, "end": 5.0, "speaker": "運営",
+         "text": "ご紹介します。"},
+        {"start": 5.0, "end": 16.0, "speaker": "登壇者",
+         "text": "本日はRAGの評価について話します。"},
+        {"start": 16.0, "end": 80.0, "speaker": "登壇者",
+         "text": "まず評価指標の定義から説明します。"},
+        {"start": 80.0, "end": 85.0, "speaker": "登壇者",
+         "text": "ありがとうございました。"},
+    ]
+
+    class GarbledTailClient(llm_detect.MockLLMClient):
+        name = "garbled-tail"
+
+        def __init__(self):
+            self.tail_calls = 0
+            self.lock = threading.Lock()
+
+        def detect_boundary(self, cs, side, presenter_names=None):
+            if side == "tail":
+                with self.lock:
+                    self.tail_calls += 1
+                    n = self.tail_calls
+                if n == 1:
+                    raise llm_detect.LLMResponseError(
+                        "Gemini API の応答を JSON オブジェクトとして"
+                        "解釈できませんでした")
+            return super().detect_boundary(cs, side, presenter_names)
+
+    client = GarbledTailClient()
+    stats = {}
+    bounds = llm_detect.detect_boundaries(
+        cues, client, presenter_names=["登壇者"],
+        hint_start=5.0, hint_end=85.0, retry_backoff=0, stats=stats)
+    check("boundary-retry: JSON解釈失敗はリトライで回復する",
+          bounds["end"] is not None and client.tail_calls == 2
+          and stats.get("tail_ok") is True,
+          f"bounds={bounds} calls={client.tail_calls} stats={stats}")
+
+
 def test_prompt_design():
     t = llm_detect.USER_TEMPLATE
     check("prompt: 具体例が明記されている",
@@ -638,6 +712,7 @@ def main():
     test_parallel_and_retry()
     test_gemini_boundary_fake_http()
     test_boundary_degraded_retry()
+    test_json_tolerance_and_retry()
     test_prompt_design()
     if FAILED:
         print(f"\nAI DETECT TEST FAILED: {FAILED}")

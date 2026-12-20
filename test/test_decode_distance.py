@@ -72,6 +72,11 @@ def atom_distance(atom):
 def check_atoms(atoms, label):
     assert atoms, f"{label}: atom が生成されていない"
     for i, atom in enumerate(atoms):
+        # 空・逆転した区間は trim が0フレームになり ffmpeg が
+        # "Could not open encoder before EOF" で落ちる (2026-12-21)
+        for seg in atom["segments"]:
+            assert seg[2] - seg[1] > 0, (
+                f"{label}: atom {i} に空・逆転した区間がある: {seg}")
         d = atom_distance(atom)
         assert d <= CAP + 1e-6, (
             f"{label}: atom {i} のデコード距離 {d:.2f}s が上限 "
@@ -123,6 +128,18 @@ def run_unified(keeps, dissolve=0.8):
     return rec.atoms
 
 
+def run_main_cut(keeps, dissolve=0.8):
+    """従来方式の本編カット (フォールバック経路) を Recorder で捕捉する。"""
+    with tempfile.TemporaryDirectory() as td:
+        with Recorder() as rec:
+            edit._build_main_cut(
+                Path("/nonexistent/input.mp4"), keeps,
+                1920, 1080, FPS, Path(td) / "out.mp4",
+                18, "fast", None, 300.0, dissolve=dissolve,
+                workdir=Path(td))
+    return rec.atoms
+
+
 def trans_atoms(atoms):
     """2区間 + xfade の atom (= つなぎ目断片) だけを返す。"""
     return [a for a in atoms if a["ds"] and len(a["segments"]) == 2]
@@ -170,6 +187,52 @@ def main():
         assert len(a["inputs"]) == 2, (
             f"unified: trans atom の入力が分割されていない: {a['inputs']}")
     print(f"OK   unified: trans atom {len(tr)} 件すべて入力分割")
+
+    # --- 空・極短の保持区間 (2026-12-21 実素材の回帰) ---
+    # 候補境界の近接で生じた数ms級スリバーや、plan の丸めで長さ0に
+    # なった区間が混ざると、atom の区間が空になって ffmpeg が
+    # "Could not open encoder before EOF" で落ちた。あわせて端の
+    # 保持区間がディゾルブより短いと統合方式が使えず従来方式に
+    # フォールバックしていた。どちらも落ちずに描けることを見る。
+    dirty = [(0.0, 0.5), (10.0, 60.0), (60.2, 60.21), (61.0, 61.0),
+             (62.0, 120.0), (130.0, 130.3)]
+    clean = edit._sanitize_keeps(dirty, FPS)
+    assert clean == [(0.0, 0.5), (10.0, 60.0), (62.0, 120.0),
+                     (130.0, 130.3)], clean
+    print("OK   sanitize: 空・極短区間を除外し端の短区間は残す")
+    assert edit._sanitize_keeps([(5.0, 5.0), (9.0, 8.0)], FPS) == []
+    assert edit._sanitize_keeps([(0.0, 0.05), (10.0, 10.08)], FPS) == \
+        [(10.0, 10.08)]
+    assert edit._sanitize_keeps([(0.0, 10.0), (9.0, 20.0)], FPS) == \
+        [(0.0, 20.0)]
+    print("OK   sanitize: 全滅時は最長1区間、重なりは併合")
+
+    # 統合方式: 端がディゾルブより短くてもフォールバックせず描ける
+    check_atoms(run_unified(dirty),
+                "unified: 端の短区間 + 極短・空区間")
+    # 従来方式 (フォールバック先) でも極短・空区間で落ちない
+    check_atoms(run_main_cut(dirty),
+                "legacy main-cut: 端の短区間 + 極短・空区間")
+    # 保持区間1個だけ・ディゾルブより短い場合も統合方式で描ける
+    check_atoms(run_unified([(10.0, 10.5)]),
+                "unified: 短い保持区間1個だけ")
+
+    # _render_chain2 自体も空区間を落として描く (最後の防御)
+    captured = {}
+    orig_run = edit._run_ffmpeg
+    edit._run_ffmpeg = lambda cmd, *a, **kw: captured.update(cmd=cmd)
+    try:
+        edit._render_chain2(
+            [{"kind": "file", "path": Path("/nonexistent/input.mp4"),
+              "audio": True, "seek": 0.0}],
+            [(0, 0.0, 10.0), (0, 10.0, 10.0), (0, 20.0, 30.0)],
+            [0.8, 0.8], 320, 180, FPS, Path("/tmp/out.mp4"),
+            ["-c:v", "libx264"], None, 19.2)
+    finally:
+        edit._run_ffmpeg = orig_run
+    fc = captured["cmd"][captured["cmd"].index("-filter_complex") + 1]
+    assert "[v1]" in fc and "[v2]" not in fc, fc
+    print("OK   chain2: 空区間を落として残りを xfade 接続")
 
     print("DECODE-DISTANCE OK")
     return 0

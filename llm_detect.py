@@ -254,10 +254,21 @@ def detect_phrases(cues):
     return _merge(out)
 
 
+class LLMResponseError(ValueError):
+    """LLM 応答が使えない形だった (JSON解釈不能・テキスト無し等)。
+
+    応答の乱れは一過性のことが多く、同じ問い合わせのリトライで
+    直る見込みがあるため、リトライ対象として扱う。境界判定が
+    これで即失敗し終了点が録画末尾のままになった事例
+    (2026-12-21 実素材) への対策。"""
+
+
 # ---------------------------------------------------------------------------
-# リトライ (タイムアウト / 429 / 5xx / ネットワークエラー)
+# リトライ (タイムアウト / 429 / 5xx / ネットワークエラー / 応答の乱れ)
 # ---------------------------------------------------------------------------
 def _is_retryable(exc) -> bool:
+    if isinstance(exc, LLMResponseError):
+        return True
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code == 429 or exc.code >= 500
     if isinstance(exc, (TimeoutError, ConnectionError)):
@@ -334,7 +345,7 @@ class GeminiClient:
                 if "text" in part:
                     text += part["text"]
         if not text:
-            raise RuntimeError("Gemini API の応答にテキストがありません")
+            raise LLMResponseError("Gemini API の応答にテキストがありません")
         return text
 
     def detect_window(self, cues):
@@ -354,43 +365,113 @@ class GeminiClient:
             cues=format_cues(cues),
             presenters="、".join(presenter_names or []) or "不明")
         # 答えは小さい JSON 1つ。出力上限を絞って長考による
-        # タイムアウト (2026-12-14 あたま判定で発生) を抑える
+        # タイムアウト (2026-12-14 あたま判定で発生) を抑える。
+        # 1024 では応答が途中で切れて JSON 解釈に失敗した疑いがある
+        # (2026-12-21 おしり判定) ため、長考を許さない範囲で 2048。
         return _extract_json_object(
-            self._generate(prompt, BOUNDARY_SCHEMA, max_output_tokens=1024))
+            self._generate(prompt, BOUNDARY_SCHEMA, max_output_tokens=2048))
+
+
+def _repair_truncated_json(text: str):
+    """途中で切れた JSON の修復候補を返す (直らなければ None)。
+
+    出力上限で応答が切れると、文字列の途中や閉じ括弧の欠けた形で
+    返る。開いている文字列・括弧を閉じ、末尾の不完全な要素
+    (カンマや `"key":` で終わる形) を落として解釈を試みる。
+    境界判定のように答えの要 (cue) が前半にある場合はこれで拾える。"""
+    s = text.strip()
+    # コードフェンスの残骸を落とす
+    s = re.sub(r"^```(?:json)?\s*", "", s)
+    s = re.sub(r"\s*```$", "", s)
+    start = min((i for i in (s.find("{"), s.find("[")) if i >= 0),
+                default=-1)
+    if start < 0:
+        return None
+    s = s[start:]
+    for _ in range(4):
+        # 文字列の内外と括弧の対応を走査する
+        stack = []
+        in_str = False
+        esc = False
+        for ch in s:
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch in "{[":
+                stack.append("}" if ch == "{" else "]")
+            elif ch in "}]" and stack and stack[-1] == ch:
+                stack.pop()
+        cand = s + ('"' if in_str else "") + "".join(reversed(stack))
+        try:
+            return json.loads(cand)
+        except json.JSONDecodeError:
+            pass
+        # 末尾の不完全な要素を落として再試行
+        trimmed = re.sub(r',\s*"(?:[^"\\]|\\.)*"\s*:\s*$', "", s)
+        trimmed = re.sub(r",\s*$", "", trimmed)
+        if trimmed == s:
+            return None
+        s = trimmed
+    return None
+
+
+def _loads_tolerant(text: str, opener: str):
+    """応答テキストから JSON 値を寛容に取り出す。失敗したら None。
+
+    そのまま → 先頭の { / [ から raw_decode (後ろの説明文を無視)
+    → 途中で切れた JSON の修復、の順に試す。"""
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    idx = text.find(opener)
+    if idx >= 0:
+        try:
+            v, _ = json.JSONDecoder().raw_decode(text[idx:])
+            return v
+        except json.JSONDecodeError:
+            pass
+    return _repair_truncated_json(text)
 
 
 def _extract_json_array(text: str):
-    """応答テキストから JSON 配列を取り出す (コードフェンス等の混入に耐える)。"""
-    text = text.strip()
-    try:
-        v = json.loads(text)
-        if isinstance(v, list):
-            return v
-    except json.JSONDecodeError:
-        pass
-    m = re.search(r"\[.*\]", text, re.S)
-    if m:
-        v = json.loads(m.group(0))
-        if isinstance(v, list):
-            return v
-    raise ValueError("Gemini API の応答を JSON 配列として解釈できませんでした")
+    """応答テキストから JSON 配列を取り出す (コードフェンス等の混入や
+    途中切れに耐える)。解釈できなければ LLMResponseError (リトライ対象)。"""
+    v = _loads_tolerant(text, "[")
+    if isinstance(v, list):
+        return v
+    raise LLMResponseError(
+        "Gemini API の応答を JSON 配列として解釈できませんでした")
 
 
 def _extract_json_object(text: str):
-    """応答テキストから JSON オブジェクトを取り出す。"""
-    text = text.strip()
-    try:
-        v = json.loads(text)
-        if isinstance(v, dict):
-            return v
-    except json.JSONDecodeError:
-        pass
-    m = re.search(r"\{.*\}", text, re.S)
+    """応答テキストから JSON オブジェクトを取り出す (混入・途中切れに
+    耐える)。最後の手段として、境界判定の要である cue だけでも
+    正規表現で拾う。解釈できなければ LLMResponseError (リトライ対象)。"""
+    v = _loads_tolerant(text, "{")
+    if isinstance(v, dict):
+        return v
+    m = re.search(r'"cue"\s*:\s*(\d+)', text or "")
     if m:
-        v = json.loads(m.group(0))
-        if isinstance(v, dict):
-            return v
-    raise ValueError("Gemini API の応答を JSON オブジェクトとして解釈できませんでした")
+        out = {"cue": int(m.group(1)), "reason": "", "confidence": 0.5}
+        mc = re.search(r'"confidence"\s*:\s*([\d.]+)', text)
+        if mc:
+            try:
+                out["confidence"] = float(mc.group(1))
+            except ValueError:
+                pass
+        return out
+    raise LLMResponseError(
+        "Gemini API の応答を JSON オブジェクトとして解釈できませんでした")
 
 
 # ---------------------------------------------------------------------------

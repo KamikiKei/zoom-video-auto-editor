@@ -383,6 +383,48 @@ def _min_body(fps):
     return max(0.12, 3.0 / max(fps, 1))
 
 
+def _sanitize_keeps(keeps, fps):
+    """保持区間から空・極短の区間を取り除き、重なりを併合する。
+
+    カット候補の境界が近接すると保持区間は数ms級のスリバーになり、
+    plan の丸め (小数3桁) で長さ0になることもある。そのまま描くと
+    trim が0フレームになり、ffmpeg が "Could not open encoder
+    before EOF" で落ちる (2026-12-21 実素材: atom が0バイト生成)。
+    本体の下限 (_min_body) 未満の区間は内容として無いに等しいので
+    落とす (前後のカットがその分つながるだけ)。全部が極短な場合は
+    最も長い1区間だけ残す。"""
+    cleaned = []
+    for a, b in sorted((float(a), float(b)) for a, b in keeps):
+        if b <= a:
+            continue
+        if cleaned and a <= cleaned[-1][1]:
+            cleaned[-1] = (cleaned[-1][0], max(cleaned[-1][1], b))
+        else:
+            cleaned.append((a, b))
+    floor = _min_body(fps)
+    kept = [(a, b) for a, b in cleaned if b - a >= floor]
+    if kept:
+        return kept
+    if cleaned:
+        return [max(cleaned, key=lambda k: k[1] - k[0])]
+    return []
+
+
+def _edge_dissolve(dissolve, edge_len, other_d, fps):
+    """端の保持区間 (長さ edge_len、反対側のつなぎ目 other_d) と
+    OP/ED 素材の間のディゾルブ秒。
+
+    端区間がディゾルブより短い場合に、_join_plan と同じ考え方で
+    ディゾルブを縮めて区間本体を保証する。本体 _min_body を優先し、
+    無理なら最低1フレーム残す。それも無理なら0 (ハードカット)。"""
+    frame = 1.0 / max(fps, 1)
+    d = min(dissolve, 0.45 * edge_len)
+    cap = edge_len - other_d - _min_body(fps)
+    if cap < frame:
+        cap = edge_len - other_d - frame
+    return max(0.0, min(d, cap))
+
+
 def _shrink_pair(before, after, target):
     """before + after が target 以下になるよう、大きい側から縮める。
     どちらも 0 未満にはしない。"""
@@ -482,6 +524,17 @@ def _render_chain2(inputs, segments, ds, width, height, fps, out_path,
     注意: この方式は区間のフレームをグラフ内に溜めるため、メモリ使用量が
     区間数と長さに比例する。大きな plan では断片方式 (_build_unified /
     _build_main_cut_smart) を使う。"""
+    # 空・逆転した区間は trim が0フレームになり、エンコーダが開けず
+    # ffmpeg が落ちるため落とす (通常は _sanitize_keeps で事前に
+    # 除外されるが、最後の防御)。つなぎ目の ds は、残った区間同士の
+    # 間にあるものの最小値を採る。
+    if any(b - a <= 0 for _, a, b in segments):
+        kept_idx = [i for i, (_, a, b) in enumerate(segments) if b - a > 0]
+        if not kept_idx:
+            raise ValueError("描画できる区間がありません (全区間が空です)")
+        if ds:
+            ds = [min(ds[p:q]) for p, q in zip(kept_idx, kept_idx[1:])]
+        segments = [segments[i] for i in kept_idx]
     scale = _scale_chain(width, height, fps)
     afmt = "aresample=48000,aformat=channel_layouts=stereo"
     if pcm_audio:
@@ -763,6 +816,7 @@ def _build_main_cut(input_video, keeps, width, height, fps, out_path,
     """無音を除いた本編だけの中間ファイルを作る (従来方式・フォールバック用)。
     つなぎ目にはディゾルブ (xfade/acrossfade) をかける。
     保持区間が多い場合はメモリ安全な分割方式 (_build_main_cut_smart)。"""
+    keeps = _sanitize_keeps(keeps, fps)
     joins, _ = _join_plan(keeps, dissolve, fps)
     if joins and _needs_smart_render(keeps):
         _progress(f"保持区間が {len(keeps)} 個あるため、メモリ安全な分割方式で本編を作ります")
@@ -787,14 +841,19 @@ def _build_unified(plan, thumb, output, cfg, enc_args, progress_cb, workdir,
     有界性と AAC プライミング対策 (断片音声は PCM) は _build_main_cut_smart
     と同じ仕組み。断片は workdir の下に作り、完成品だけを output に書く。
 
-    端の保持区間がディゾルブより短い場合はつなぎ目断片を作れないため
-    RuntimeError を投げ、呼び出し側で従来方式にフォールバックさせる。
+    端の保持区間がディゾルブより短い場合は、OP/ED とのつなぎ目の
+    ディゾルブを縮めて吸収する (_edge_dissolve)。以前はここで統合
+    方式を諦めて従来方式にフォールバックしていたが、端の短い区間は
+    普通に起きる (2026-12-21 実素材) ため、縮める側に倒した。
     """
     vinfo = plan["video"]
     video = Path(vinfo["path"])
     width, height, fps = vinfo["width"], vinfo["height"], vinfo["fps"]
     has_audio = vinfo["has_audio"]
-    keeps = [tuple(k) for k in plan["silence"]["keeps"]]
+    keeps = _sanitize_keeps(
+        [tuple(k) for k in plan["silence"]["keeps"]], fps)
+    if not keeps:
+        raise ValueError("保持区間がありません")
     dissolve = float(cfg.get("dissolve", 0.8))
 
     asset_type, asset_info = _resolve_asset(thumb, cfg)
@@ -803,11 +862,17 @@ def _build_unified(plan, thumb, output, cfg, enc_args, progress_cb, workdir,
         raise ValueError("ディゾルブ秒数がクリップ長より長いです。dissolveを短くしてください")
 
     joins, main_len = _join_plan(keeps, dissolve, fps)
-    expected = float(plan.get("expected_duration")
-                     or (intro + main_len + outro - 2 * dissolve))
-    if dissolve > 0 and keeps and (keeps[0][1] - keeps[0][0] < dissolve
-                                   or keeps[-1][1] - keeps[-1][0] < dissolve):
-        raise RuntimeError("端の保持区間がディゾルブより短いため統合方式を使えません")
+    # OP→先頭区間 / 末尾区間→ED のディゾルブ。保持区間が1個だけの
+    # 場合は両端が同じ区間を分け合うので、頭を決めてから尻を決める。
+    d_head = d_tail = dissolve
+    if dissolve > 0:
+        first_join = joins[0][0] if joins else 0.0
+        last_join = joins[-1][0] if joins else 0.0
+        d_head = _edge_dissolve(dissolve, keeps[0][1] - keeps[0][0],
+                                first_join if joins else 0.0, fps)
+        d_tail = _edge_dissolve(dissolve, keeps[-1][1] - keeps[-1][0],
+                                last_join if joins else d_head, fps)
+    expected = intro + main_len + outro - d_head - d_tail
 
     # --- クリップ列と、各クリップの「手前のつなぎ目」秒数 ---
     clips = [{"src": "asset", "a": 0.0, "b": intro}]
@@ -817,7 +882,7 @@ def _build_unified(plan, thumb, output, cfg, enc_args, progress_cb, workdir,
     if dissolve <= 0:
         dbefore = [0.0] * m
     else:
-        dbefore = [0.0, dissolve] + [d for d, _ in joins] + [dissolve]
+        dbefore = [0.0, d_head] + [d for d, _ in joins] + [d_tail]
     lens = [c["b"] - c["a"] for c in clips]
     min_body = _min_body(fps)
 
@@ -1348,6 +1413,12 @@ def compute_plan(input_video: Path, cfg: dict, transcript_path=None, thumb=None,
         cur = max(cur, ce)
     if cur < end:
         keeps.append((cur, end))
+    # 候補境界の近接で生じる空・極短の保持区間は描画を落とすため除く
+    n_keeps_raw = len(keeps)
+    keeps = _sanitize_keeps(keeps, fps)
+    if len(keeps) < n_keeps_raw:
+        _progress(f"極端に短い保持区間 {n_keeps_raw - len(keeps)} 個を"
+                  "除外しました")
     if not keeps:
         raise ValueError("カット後に残る区間がありません")
 
@@ -1428,7 +1499,8 @@ def _render_one_pass(plan, thumb, output, cfg, enc_args, progress_cb,
     video = Path(vinfo["path"])
     width, height, fps = vinfo["width"], vinfo["height"], vinfo["fps"]
     has_audio = vinfo["has_audio"]
-    keeps = [tuple(k) for k in plan["silence"]["keeps"]]
+    keeps = _sanitize_keeps(
+        [tuple(k) for k in plan["silence"]["keeps"]], fps)
     dissolve = float(cfg.get("dissolve", 0.8))
 
     asset_type, asset_info = _resolve_asset(thumb, cfg)
@@ -1612,7 +1684,8 @@ def _render_legacy(plan, thumb, output, cfg, enc_args, progress_cb,
     preset = str(cfg.get("preset", "fast"))
     asset_type, asset_info = _resolve_asset(thumb, cfg)
 
-    keeps = [tuple(k) for k in plan["silence"]["keeps"]]
+    keeps = _sanitize_keeps(
+        [tuple(k) for k in plan["silence"]["keeps"]], fps)
     single = (len(keeps) == 1 and abs(keeps[0][0] - trim_start) < 0.01
               and abs(keeps[0][1] - end) < 0.01)
 
@@ -1752,6 +1825,19 @@ def render_plan(plan: dict, output: Path, cfg: dict = None, thumb=None, progress
         plan2 = dict(plan)
         plan2["video"] = dict(plan["video"])
         plan2["video"]["path"] = str(local_video)
+        # plan が旧版やエディタ経由で空・極短の保持区間を含む場合に
+        # 備え、描画前に一度だけ掃除する (全方式に効く)
+        silence = dict(plan2.get("silence") or {})
+        raw_keeps = silence.get("keeps") or []
+        if raw_keeps:
+            clean = _sanitize_keeps(
+                [tuple(k) for k in raw_keeps],
+                float(plan2["video"].get("fps") or 30.0))
+            if len(clean) != len(raw_keeps):
+                print(f"  極端に短い保持区間 "
+                      f"{len(raw_keeps) - len(clean)} 個を除外しました")
+            silence["keeps"] = [list(k) for k in clean]
+            plan2["silence"] = silence
 
         if eff.get("one_pass", True):
             keeps = [tuple(k) for k
