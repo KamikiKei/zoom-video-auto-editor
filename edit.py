@@ -260,7 +260,7 @@ def _encoder_args(cfg):
 # ---------------------------------------------------------------------------
 # 無音検出と保持区間
 # ---------------------------------------------------------------------------
-def detect_silences(path: Path, min_sec=3.0, db=-38):
+def detect_silences(path: Path, min_sec=8.0, db=-38):
     """min_sec 以上の無音区間 [(start, end), ...] (絶対時刻) を返す"""
     result = subprocess.run(
         ["ffmpeg", "-hide_banner", "-i", str(path), "-vn",
@@ -1286,7 +1286,7 @@ def compute_plan(input_video: Path, cfg: dict, transcript_path=None, thumb=None,
     # cfg["user_cuts"] / cfg["llm_cuts"] ([[start, end], ...]) は、
     # エディタ側で確定した明示のカット区間 (人間が付けたカット /
     # 人間が有効のままにしたLLM候補) で、keeps から差し引かれる。
-    min_sec = float(cfg.get("silence_sec", 3.0))
+    min_sec = float(cfg.get("silence_sec", 8.0))
     db = int(cfg.get("silence_db", -38))
     sil_enabled = bool(cfg.get("silence_cut", False)) and has_audio
     disabled = cfg.get("disabled_cuts") or []
@@ -1913,7 +1913,7 @@ def _plan_cli(argv):
     ap.add_argument("--dissolve", type=float, help="ディゾルブ秒数")
     ap.add_argument("--asset-type", choices=["image", "video"], help="OP/ED素材の種類 (省略時は自動判定)")
     ap.add_argument("--silence-cut", action="store_true", default=None, help="指定秒数以上の無音をカットする")
-    ap.add_argument("--silence-sec", type=float, help="無音カットの最小秒数 (既定3)")
+    ap.add_argument("--silence-sec", type=float, help="無音カットの最小秒数 (既定8)")
     ap.add_argument("--silence-db", type=int, help="無音判定のしきい値 dB (既定-38)")
     ap.add_argument("--presenters", help="登壇者の話者インデックス (カンマ区切り、複数可。例: 0,1)")
     ap.add_argument("--no-keep-presenters-only", action="store_true",
@@ -2052,7 +2052,7 @@ def main():
     ap.add_argument("--dissolve", type=float, help="ディゾルブ秒数")
     ap.add_argument("--asset-type", choices=["image", "video"], help="OP/ED素材の種類 (省略時は自動判定)")
     ap.add_argument("--silence-cut", action="store_true", help="指定秒数以上の無音をカットする")
-    ap.add_argument("--silence-sec", type=float, help="無音カットの最小秒数 (既定3)")
+    ap.add_argument("--silence-sec", type=float, help="無音カットの最小秒数 (既定8)")
     ap.add_argument("--encoder", choices=["auto", "x264", "nvenc"], help="エンコーダ (既定auto)")
     ap.add_argument("--two-pass", action="store_true", help="従来の2パス方式で書き出す")
     args = ap.parse_args()

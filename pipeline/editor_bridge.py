@@ -27,8 +27,8 @@ if str(REPO_ROOT) not in sys.path:
 
 # パイプライン標準の編集設定 (edit.py compute_plan / render_plan の cfg)
 DEFAULT_CFG = {
-    "silence_cut": True,   # 3秒以上の無音をカット
-    "silence_sec": 3.0,
+    "silence_cut": True,   # 8秒以上の無音をカット
+    "silence_sec": 8.0,
     "silence_db": -38,
     "dissolve": 0.8,
     "intro_sec": 3,

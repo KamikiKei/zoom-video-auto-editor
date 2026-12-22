@@ -146,7 +146,7 @@ HTML = r"""<!DOCTYPE html>
   </div>
   <div class="row">
     <label><input type="checkbox" id="silenceCut" checked> 無音をカットする</label>
-    <label><input type="number" id="silenceSec" value="3" step="0.5" min="1" style="width:60px"> 秒以上の無音を除去</label>
+    <label><input type="number" id="silenceSec" value="8" step="0.5" min="1" style="width:60px"> 秒以上の無音を除去</label>
   </div>
   <div id="cutWrap" class="hidden">
     <div class="msg">カット候補は上のタイムラインに表示されます。斜線の区間が「切る」、黄色枠は「候補だけど残す」。候補には無音のほか、文字起こしがある場合は「運営など登壇者以外の発話」と「AI検出（トラブル・段取り・もたつき）」と定型フレーズ検出も最初から入ります（デフォルトで残すのは登壇者の発話のみ）。区間をタップ（クリック）すると 消す⇔残す が切り替わり、その位置を再生して確認できます（画面共有中の音声など、消したくない区間はタップして残してください）。残す区間もタップすればカットにできます。</div>
@@ -332,7 +332,7 @@ async function loadSilences(){
   $('cutWrap').classList.remove('hidden');
   $('cutMsg').textContent='カット候補を検出中…';
   try{
-    await fetch(`/api/silences/${jobId}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({silence_sec:parseFloat($('silenceSec').value)||3, presenters:selectedPresenters()})});
+    await fetch(`/api/silences/${jobId}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({silence_sec:parseFloat($('silenceSec').value)||8, presenters:selectedPresenters()})});
     while(true){
       await new Promise(r=>setTimeout(r,1500));
       const {st}=await pollStatus();
@@ -534,7 +534,7 @@ $('runBtn').onclick=async()=>{
     await fetch(`/api/process/${jobId}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
       trim_start:s, end:e, intro_sec:parseFloat($('introSec').value), outro_sec:parseFloat($('outroSec').value), dissolve:parseFloat($('dissolve').value),
       asset_type:document.querySelector('input[name=assetType]:checked').value,
-      silence_cut:$('silenceCut').checked, silence_sec:parseFloat($('silenceSec').value)||3,
+      silence_cut:$('silenceCut').checked, silence_sec:parseFloat($('silenceSec').value)||8,
       presenters:selectedPresenters(),
       disabled_cuts:cutCandidates.filter(c=>!c.enabled&&c.source!=='user').map(c=>[c.start,c.end]),
       user_cuts:cutCandidates.filter(c=>c.enabled&&c.source==='user').map(c=>[c.start,c.end]),
@@ -849,7 +849,7 @@ class Handler(BaseHTTPRequestHandler):
                 sys.path.insert(0, str(BASE))
                 from edit import detect_silences, probe
                 d = job_dir(job_id)
-                min_sec = float(params.get("silence_sec", 3.0))
+                min_sec = float(params.get("silence_sec", 8.0))
                 db = int(params.get("silence_db", -38))
                 found = detect_silences(d / "input.mp4", min_sec, db)
                 cands = [{"start": round(s, 3), "end": round(e, 3),
@@ -960,7 +960,7 @@ class Handler(BaseHTTPRequestHandler):
             "dissolve": float(params.get("dissolve", 0.8)),
             "asset_type": params.get("asset_type", "image"),
             "silence_cut": bool(params.get("silence_cut", False)),
-            "silence_sec": float(params.get("silence_sec", 3.0)),
+            "silence_sec": float(params.get("silence_sec", 8.0)),
         }
         if params.get("presenters") is not None:
             cfg["presenters"] = [int(p) for p in params["presenters"]]
